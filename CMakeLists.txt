@@ -24,6 +24,7 @@
 
 cmake_minimum_required(VERSION 3.13)
 
+set(PICO_SDK_PATH ${CMAKE_CURRENT_LIST_DIR}/../../../pico-sdk)
 include(pico_sdk_import.cmake)
 
 project(test_project C CXX ASM)
@@ -56,6 +57,7 @@ pico_set_linker_script(bootloader ${CMAKE_CURRENT_SOURCE_DIR}/bootloader.ld)
 
 target_link_libraries(bootloader
                       pico_stdlib
+                      hardware_clocks
                       hardware_dma
                       hardware_flash
                       hardware_structs
@@ -68,7 +70,10 @@ set(BOOTLOADER_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL "")
 
 function(bootloader_define_library)
 	set(NAME bootloader)
-	set(ORIGINAL_BIN ${CMAKE_CURRENT_BINARY_DIR}/${NAME}.bin)
+	# Named distinctly from "${NAME}.bin" since newer Pico SDK versions (>2.1.1)
+	# already generate that exact file via pico_add_extra_outputs(), and having
+	# two rules produce the same output breaks Ninja ("multiple rules generate").
+	set(ORIGINAL_BIN ${CMAKE_CURRENT_BINARY_DIR}/${NAME}_lib.bin)
 	set(BIN_ASM ${CMAKE_CURRENT_BINARY_DIR}/${NAME}_bin.S)
 
 	add_custom_target(${NAME}_bin DEPENDS ${ORIGINAL_BIN})
@@ -101,18 +106,22 @@ function(bootloader_build_combined NAME)
 
 	pico_set_linker_script(${NAME} ${BOOTLOADER_DIR}/combined.ld)
 
-	pico_add_bin_output(${NAME})
+	# Not calling pico_add_bin_output(${NAME}) here: the caller (SquidCopro's
+	# CMakeLists.txt) already calls pico_add_extra_outputs(${NAME}), which
+	# generates ${NAME}.bin. On newer Pico SDK versions (>2.1.1) that output
+	# is tracked as an explicit Ninja build rule, so calling it a second time
+	# here causes "<NAME>.bin is defined as an output multiple times".
 
-	# TODO: The hard-coded 16k here is a bit nasty
+	# TODO: The hard-coded 32k here is a bit nasty
 	add_custom_target(${APP}_bin DEPENDS ${APP_BIN})
-	add_custom_command(OUTPUT ${APP_BIN} DEPENDS ${NAME}.bin
-		COMMAND dd ibs=1k iseek=16 if=${NAME}.bin of=${APP_BIN}
+	add_custom_command(OUTPUT ${APP_BIN} DEPENDS ${NAME}
+		COMMAND dd ibs=1k iseek=32 if=$<TARGET_FILE_DIR:${NAME}>/${NAME}.bin of=${APP_BIN}
 	)
 
 	# TODO: The hard-coded address here is a bit nasty
 	add_custom_target(${APP}_hdr DEPENDS ${APP}_bin)
 	add_custom_command(OUTPUT ${APP_HDR} DEPENDS ${APP_BIN}
-		COMMAND ${BOOTLOADER_DIR}/gen_imghdr.py -a 0x10004000 ${APP_BIN} ${APP_HDR}
+		COMMAND ${BOOTLOADER_DIR}/gen_imghdr.py -a 0x10008000 ${APP_BIN} ${APP_HDR}
 	)
 
 	add_custom_target(${COMBINED} ALL DEPENDS ${APP_HDR})

@@ -3,11 +3,17 @@
  *
  * SPDX-License-Identifier: BSD-3-Clause
  */
+
+
+
 #include <stdio.h>
 #include <string.h>
 
+#include "pico/stdlib.h"
 #include "RP2040.h"
 #include "pico/time.h"
+#include "pico/stdio_uart.h"
+#include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/flash.h"
 #include "hardware/structs/dma.h"
@@ -17,26 +23,65 @@
 #include "hardware/uart.h"
 #include "hardware/watchdog.h"
 
-#ifdef DEBUG
+#define UART_TX_PIN 12
+#define UART_RX_PIN 13
+#define UART_BAUD   921600
+
+#define LOG_UART_TX_PIN 8
+#define LOG_UART_BAUD   921600
+
+#define LOG_LEVEL_NONE 		0
+#define LOG_LEVEL_ERROR 	1
+#define LOG_LEVEL_INFO  	2
+#define LOG_LEVEL_DEBUG 	3
+
+#define LOG_LEVEL LOG_LEVEL_INFO
+
+#if LOG_LEVEL > LOG_LEVEL_NONE
 #include <stdio.h>
-#include "pico/stdio_usb.h"
-#define DBG_PRINTF_INIT() stdio_usb_init()
-#define DBG_PRINTF(...) printf(__VA_ARGS__)
+#include <stdarg.h>
+void debug_uart_init()
+{
+    uart_init(uart1, LOG_UART_BAUD);
+    gpio_set_function(LOG_UART_TX_PIN, GPIO_FUNC_UART);
+    stdio_uart_init_full(uart1, LOG_UART_BAUD, LOG_UART_TX_PIN, -1);
+}
+#define DBG_PRINTF_INIT() debug_uart_init()
+
+void boot_log(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    printf("[BOOT] ");
+    vprintf(format, args);
+    va_end(args);
+}
 #else
 #define DBG_PRINTF_INIT() { }
-#define DBG_PRINTF(...) { }
+#endif
+
+#if LOG_LEVEL >= LOG_LEVEL_DEBUG
+	#define LOG_DEBUG(...) boot_log( __VA_ARGS__)
+#else
+	#define LOG_DEBUG(...) { }
+#endif
+#if LOG_LEVEL >= LOG_LEVEL_INFO
+	#define LOG_INFO(...) boot_log( __VA_ARGS__)
+#else
+	#define LOG_INFO(...) { }
+#endif
+#if LOG_LEVEL >= LOG_LEVEL_ERROR
+	#define LOG_ERROR(...) boot_log( __VA_ARGS__)
+#else
+	#define LOG_ERROR(...) { }
 #endif
 
 // The bootloader can be entered in three ways:
-//  - BOOTLOADER_ENTRY_PIN is low
+//  - BOOTLOADER_ENTRY_PIN is high
 //  - Watchdog scratch[5] == BOOTLOADER_ENTRY_MAGIC && scratch[6] == ~BOOTLOADER_ENTRY_MAGIC
 //  - No valid image header
-#define BOOTLOADER_ENTRY_PIN 15
+#define BOOTLOADER_ENTRY_PIN 28
 #define BOOTLOADER_ENTRY_MAGIC 0xb105f00d
-
-#define UART_TX_PIN 0
-#define UART_RX_PIN 1
-#define UART_BAUD   921600
 
 #define CMD_SYNC   (('S' << 0) | ('Y' << 8) | ('N' << 16) | ('C' << 24))
 #define CMD_READ   (('R' << 0) | ('E' << 8) | ('A' << 16) | ('D' << 24))
@@ -53,7 +98,7 @@
 #define RSP_OK   (('O' << 0) | ('K' << 8) | ('O' << 16) | ('K' << 24))
 #define RSP_ERR  (('E' << 0) | ('R' << 8) | ('R' << 16) | ('!' << 24))
 
-#define IMAGE_HEADER_OFFSET (12 * 1024)
+#define IMAGE_HEADER_OFFSET (28 * 1024)
 
 #define WRITE_ADDR_MIN (XIP_BASE + IMAGE_HEADER_OFFSET + FLASH_SECTOR_SIZE)
 #define ERASE_ADDR_MIN (XIP_BASE + IMAGE_HEADER_OFFSET)
@@ -87,7 +132,10 @@ static void jump_to_vtor(uint32_t vtor)
 
 	SCB->VTOR = (volatile uint32_t)(vtor);
 
-	asm volatile("msr msp, %0"::"g"
+	// "msr msp" only accepts a register operand, so force the "r"
+	// constraint; with "g" newer GCC versions (e.g. 16.x) may emit a
+	// memory operand directly, which is an invalid Thumb encoding.
+	asm volatile("msr msp, %0"::"r"
 			(*(volatile uint32_t *)vtor));
 	asm volatile("bx %0"::"r" (reset_vector));
 }
@@ -360,11 +408,13 @@ static uint32_t handle_erase(uint32_t *args_in, uint8_t *data_in, uint32_t *resp
 
 	if ((addr < ERASE_ADDR_MIN) || (addr + size >= FLASH_ADDR_MAX)) {
 		// Outside flash
+		LOG_ERROR("Erase outside flash: min=%08x, max=%08x, addr=%08lx, size=%08lx\n", ERASE_ADDR_MIN, FLASH_ADDR_MAX, addr, size);
 		return RSP_ERR;
 	}
 
 	if ((addr & (FLASH_SECTOR_SIZE - 1)) || (size & (FLASH_SECTOR_SIZE - 1))) {
 		// Must be aligned
+		LOG_ERROR("Erase not aligned: addr=%08lx, size=%08lx\n", addr, size);
 		return RSP_ERR;
 	}
 
@@ -380,11 +430,13 @@ static uint32_t size_write(uint32_t *args_in, uint32_t *data_len_out, uint32_t *
 
 	if ((addr < WRITE_ADDR_MIN) || (addr + size >= FLASH_ADDR_MAX)) {
 		// Outside flash
+		LOG_ERROR("Write outside flash: min=%08x, max=%08x, addr=%08lx, size=%08lx\n", ERASE_ADDR_MIN, FLASH_ADDR_MAX, addr, size);
 		return RSP_ERR;
 	}
 
 	if ((addr & (FLASH_PAGE_SIZE - 1)) || (size & (FLASH_PAGE_SIZE -1))) {
 		// Must be aligned
+		LOG_ERROR("Write not aligned: addr=%08lx, size=%08lx\n", addr, size);
 		return RSP_ERR;
 	}
 
@@ -420,24 +472,36 @@ struct image_header {
 };
 static_assert(sizeof(struct image_header) == FLASH_PAGE_SIZE, "image_header must be FLASH_PAGE_SIZE bytes");
 
+
 static bool image_header_ok(struct image_header *hdr)
 {
 	uint32_t *vtor = (uint32_t *)hdr->vtor;
 
 	uint32_t calc = calc_crc32((void *)hdr->vtor, hdr->size);
+	uint8_t num_calcs = 0;
 
 	// CRC has to match
-	if (calc != hdr->crc) {
-		return false;
+	while (calc != hdr->crc) {
+		LOG_ERROR("CRC mismatch: calculated %08lx. Expected %08lx\n", calc, hdr->crc);
+		num_calcs++;
+		if (num_calcs > 10) {
+			LOG_ERROR("Too many CRC mismatches, giving up\n");
+			return false;
+		}
+		// sleep 1 ms
+		sleep_ms(1);
+		calc = calc_crc32((void *)hdr->vtor, hdr->size);
 	}
 
 	// Stack pointer needs to be in RAM
 	if (vtor[0] < SRAM_BASE) {
+		LOG_ERROR("SP not in RAM: %08lx\n", vtor[0]);
 		return false;
 	}
 
 	// Reset vector should be in the image, and thumb (bit 0 set)
 	if ((vtor[1] < hdr->vtor) || (vtor[1] > hdr->vtor + hdr->size) || !(vtor[1] & 1)) {
+		LOG_ERROR("Bad reset vector: %08lx\n", vtor[1]);
 		return false;
 	}
 
@@ -454,12 +518,16 @@ static uint32_t handle_seal(uint32_t *args_in, uint8_t *data_in, uint32_t *resp_
 		.crc = args_in[2],
 	};
 
+	LOG_INFO("Sealing: vtor=%08lx, size=%08lx, crc=%08lx\n", hdr.vtor, hdr.size, hdr.crc);
+
 	if ((hdr.vtor & 0xff) || (hdr.size & 0x3)) {
 		// Must be aligned
+		LOG_ERROR("Seal not aligned: vtor=%08lx, size=%08lx\n", hdr.vtor, hdr.size);
 		return RSP_ERR;
 	}
 
 	if (!image_header_ok(&hdr)) {
+		LOG_ERROR("Seal failed validation\n");
 		return RSP_ERR;
 	}
 
@@ -468,8 +536,10 @@ static uint32_t handle_seal(uint32_t *args_in, uint8_t *data_in, uint32_t *resp_
 
 	struct image_header *check = (struct image_header *)(XIP_BASE + IMAGE_HEADER_OFFSET);
 	if (memcmp(&hdr, check, sizeof(hdr))) {
+		LOG_ERROR("Seal failed write verification\n");
 		return RSP_ERR;
 	}
+	LOG_INFO("Seal OK\n");
 
 	return RSP_OK;
 }
@@ -574,11 +644,8 @@ static enum state state_wait_for_sync(struct cmd_context *ctx)
 
 	ctx->status = CMD_SYNC;
 
-	gpio_put(PICO_DEFAULT_LED_PIN, 1);
-
 	while (idx < sizeof(ctx->opcode)) {
 		uart_read_blocking(uart0, &recv[idx], 1);
-		gpio_xor_mask((1 << PICO_DEFAULT_LED_PIN));
 
 		if (recv[idx] != match[idx]) {
 			// Start again
@@ -597,6 +664,13 @@ static enum state state_wait_for_sync(struct cmd_context *ctx)
 static enum state state_read_opcode(struct cmd_context *ctx)
 {
 	uart_read_blocking(uart0, (uint8_t *)&ctx->opcode, sizeof(ctx->opcode));
+
+	// print opcode as 4 chars
+	LOG_DEBUG("Op=%c%c%c%c\n",
+			(char)(ctx->opcode & 0xff),
+			(char)((ctx->opcode >> 8) & 0xff),
+			(char)((ctx->opcode >> 16) & 0xff),
+			(char)((ctx->opcode >> 24) & 0xff));
 
 	return STATE_READ_ARGS;
 }
@@ -674,23 +748,23 @@ static enum state state_error(struct cmd_context *ctx)
 
 static bool should_stay_in_bootloader()
 {
+	// return true;
 	bool wd_says_so = (watchdog_hw->scratch[5] == BOOTLOADER_ENTRY_MAGIC) &&
 		(watchdog_hw->scratch[6] == ~BOOTLOADER_ENTRY_MAGIC);
 
-	return !gpio_get(BOOTLOADER_ENTRY_PIN) || wd_says_so;
+	return gpio_get(BOOTLOADER_ENTRY_PIN) || wd_says_so;
 }
 
 int main(void)
 {
-	gpio_init(PICO_DEFAULT_LED_PIN);
-	gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
-	gpio_put(PICO_DEFAULT_LED_PIN, 1);
+	set_sys_clock_khz(80000, true);
+	DBG_PRINTF_INIT();
+
+	LOG_INFO("Bootloader starting...\n");
 
 	gpio_init(BOOTLOADER_ENTRY_PIN);
-	gpio_pull_up(BOOTLOADER_ENTRY_PIN);
-	gpio_set_dir(BOOTLOADER_ENTRY_PIN, 0);
-
-	sleep_ms(10);
+	gpio_set_pulls(BOOTLOADER_ENTRY_PIN, false, false);
+	gpio_set_dir(BOOTLOADER_ENTRY_PIN, GPIO_IN);
 
 	struct image_header *hdr = (struct image_header *)(XIP_BASE + IMAGE_HEADER_OFFSET);
 
@@ -701,7 +775,7 @@ int main(void)
 		jump_to_vtor(vtor);
 	}
 
-	DBG_PRINTF_INIT();
+	LOG_INFO("Staying in bootloader\n");
 
 	uart_init(uart0, UART_BAUD);
 	gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
@@ -716,34 +790,34 @@ int main(void)
 	while (1) {
 		switch (state) {
 		case STATE_WAIT_FOR_SYNC:
-			DBG_PRINTF("wait_for_sync\n");
+			LOG_DEBUG("wait_for_sync\n");
 			state = state_wait_for_sync(&ctx);
-			DBG_PRINTF("wait_for_sync done\n");
+			LOG_DEBUG("wait_for_sync done\n");
 			break;
 		case STATE_READ_OPCODE:
-			DBG_PRINTF("read_opcode\n");
+			LOG_DEBUG("read_opcode\n");
 			state = state_read_opcode(&ctx);
-			DBG_PRINTF("read_opcode done\n");
+			LOG_DEBUG("read_opcode done\n");
 			break;
 		case STATE_READ_ARGS:
-			DBG_PRINTF("read_args\n");
+			LOG_DEBUG("read_args\n");
 			state = state_read_args(&ctx);
-			DBG_PRINTF("read_args done\n");
+			LOG_DEBUG("read_args done\n");
 			break;
 		case STATE_READ_DATA:
-			DBG_PRINTF("read_data\n");
+			LOG_DEBUG("read_data\n");
 			state = state_read_data(&ctx);
-			DBG_PRINTF("read_data done\n");
+			LOG_DEBUG("read_data done\n");
 			break;
 		case STATE_HANDLE_DATA:
-			DBG_PRINTF("handle_data\n");
+			LOG_DEBUG("handle_data\n");
 			state = state_handle_data(&ctx);
-			DBG_PRINTF("handle_data done\n");
+			LOG_DEBUG("handle_data done\n");
 			break;
 		case STATE_ERROR:
-			DBG_PRINTF("error\n");
+			LOG_DEBUG("error\n");
 			state = state_error(&ctx);
-			DBG_PRINTF("error done\n");
+			LOG_DEBUG("error done\n");
 			break;
 		}
 	}
