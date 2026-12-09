@@ -106,19 +106,19 @@ function(bootloader_build_combined NAME)
 
 	pico_set_linker_script(${NAME} ${BOOTLOADER_DIR}/combined.ld)
 
-	# Not calling pico_add_bin_output(${NAME}) here: the caller (SquidCopro's
-	# CMakeLists.txt) already calls pico_add_extra_outputs(${NAME}), which
-	# generates ${NAME}.bin. On newer Pico SDK versions (>2.1.1) that output
-	# is tracked as an explicit Ninja build rule, so calling it a second time
-	# here causes "<NAME>.bin is defined as an output multiple times".
+	# Not calling pico_add_bin_output(${NAME}) here: the caller already calls
+	# pico_add_extra_outputs(${NAME}), which generates ${NAME}.bin. On newer
+	# Pico SDK versions (>2.1.1) that output is tracked as an explicit Ninja
+	# build rule, so calling it a second time here causes "<NAME>.bin is defined
+	# as an output multiple times".
 
-	# TODO: The hard-coded 32k here is a bit nasty
+	# TODO: Generalize the hard-coded 32k here
 	add_custom_target(${APP}_bin DEPENDS ${APP_BIN})
 	add_custom_command(OUTPUT ${APP_BIN} DEPENDS ${NAME}
 		COMMAND dd ibs=1k iseek=32 if=$<TARGET_FILE_DIR:${NAME}>/${NAME}.bin of=${APP_BIN}
 	)
 
-	# TODO: The hard-coded address here is a bit nasty
+	# TODO: Generalize the hard-coded address here
 	add_custom_target(${APP}_hdr DEPENDS ${APP}_bin)
 	add_custom_command(OUTPUT ${APP_HDR} DEPENDS ${APP_BIN}
 		COMMAND ${BOOTLOADER_DIR}/gen_imghdr.py -a 0x10008000 ${APP_BIN} ${APP_HDR}
